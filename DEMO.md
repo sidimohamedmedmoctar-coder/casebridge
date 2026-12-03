@@ -52,6 +52,17 @@ les tables, le compte Administrateur et les données de démonstration.
 
 **3. Frontend React (port 5173)**
 
+La première fois seulement (par exemple après un `git clone`), installer les dépendances du frontend.
+Le dossier `node_modules` n'est pas enregistré dans Git. Il faut aussi relancer cette commande si un
+`git pull` modifie `package.json`.
+
+```powershell
+cd C:\dev\casebridge\frontend
+npm install
+```
+
+Puis, à chaque fois :
+
 ```powershell
 cd C:\dev\casebridge\frontend
 npm run dev
