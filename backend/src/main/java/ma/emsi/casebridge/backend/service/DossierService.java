@@ -1,0 +1,218 @@
+package ma.emsi.casebridge.backend.service;
+
+import lombok.RequiredArgsConstructor;
+import ma.emsi.casebridge.backend.dto.AffectationRequest;
+import ma.emsi.casebridge.backend.dto.DossierModificationRequest;
+import ma.emsi.casebridge.backend.dto.DossierRequest;
+import ma.emsi.casebridge.backend.dto.DossierResponse;
+import ma.emsi.casebridge.backend.dto.GarantieRequest;
+import ma.emsi.casebridge.backend.dto.GarantieResponse;
+import ma.emsi.casebridge.backend.entity.Client;
+import ma.emsi.casebridge.backend.entity.Dossier;
+import ma.emsi.casebridge.backend.entity.Garantie;
+import ma.emsi.casebridge.backend.entity.Utilisateur;
+import ma.emsi.casebridge.backend.enums.RoleUtilisateur;
+import ma.emsi.casebridge.backend.enums.StatutDossier;
+import ma.emsi.casebridge.backend.enums.StatutPaiement;
+import ma.emsi.casebridge.backend.exception.BusinessException;
+import ma.emsi.casebridge.backend.exception.ForbiddenException;
+import ma.emsi.casebridge.backend.exception.NotFoundException;
+import ma.emsi.casebridge.backend.repository.ClientRepository;
+import ma.emsi.casebridge.backend.repository.DossierRepository;
+import ma.emsi.casebridge.backend.repository.FraisRepository;
+import ma.emsi.casebridge.backend.repository.GarantieRepository;
+import ma.emsi.casebridge.backend.repository.PaiementRepository;
+import ma.emsi.casebridge.backend.repository.UtilisateurRepository;
+import ma.emsi.casebridge.backend.security.UtilisateurCourant;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.math.BigDecimal;
+import java.time.Year;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+
+/**
+ * Dossiers de recouvrement (US-04), garanties (US-05) et affectation à un agent (US-15).
+ * Un agent ne voit et ne modifie que ses propres dossiers ; un avocat ne voit que ceux de son cabinet.
+ */
+@Service
+@RequiredArgsConstructor
+public class DossierService {
+
+    private final DossierRepository dossierRepository;
+    private final ClientRepository clientRepository;
+    private final UtilisateurRepository utilisateurRepository;
+    private final GarantieRepository garantieRepository;
+    private final FraisRepository fraisRepository;
+    private final PaiementRepository paiementRepository;
+    private final AuditService auditService;
+    private final UtilisateurCourant utilisateurCourant;
+
+    @Transactional(readOnly = true)
+    public List<DossierResponse> lister() {
+        Utilisateur utilisateur = utilisateurCourant.get();
+        List<Dossier> dossiers = switch (utilisateur.getRole()) {
+            case AGENT_RECOUVREMENT -> dossierRepository.findByAgentIdOrderByDateCreationDesc(utilisateur.getId());
+            case AVOCAT -> utilisateur.getCabinet() == null
+                    ? List.of()
+                    : dossierRepository.findByCabinetIdOrderByDateCreationDesc(utilisateur.getCabinet().getId());
+            case ADMIN -> throw new ForbiddenException("Les dossiers sont réservés aux profils métier");
+            default -> dossierRepository.findAllByOrderByDateCreationDesc();
+        };
+        return dossiers.stream().map(DossierResponse::from).toList();
+    }
+
+    @Transactional(readOnly = true)
+    public DossierResponse obtenir(Long id) {
+        Dossier dossier = trouver(id);
+        verifierLecture(utilisateurCourant.get(), dossier);
+        return DossierResponse.from(dossier);
+    }
+
+    /** US-04 : l'agent crée le dossier, qui lui est affecté ; il démarre au statut AMIABLE. */
+    @Transactional
+    public DossierResponse creer(DossierRequest requete) {
+        Utilisateur agent = utilisateurCourant.get();
+        Client client = clientRepository.findById(requete.clientId())
+                .orElseThrow(() -> new NotFoundException("Client introuvable"));
+        Dossier dossier = new Dossier();
+        dossier.setNumeroDossier(genererNumero());
+        dossier.setClient(client);
+        dossier.setMontantInitial(requete.montantInitial());
+        dossier.setMontantRestant(requete.montantInitial());
+        dossier.setDateEcheance(requete.dateEcheance());
+        dossier.setStatut(StatutDossier.AMIABLE);
+        dossier.setAgent(agent);
+        dossierRepository.save(dossier);
+        auditService.enregistrer(agent, "CREATION_DOSSIER", "Dossier", dossier.getId(),
+                dossier.getNumeroDossier() + " – " + client.getNomRaisonSociale()
+                        + " – " + dossier.getMontantInitial() + " MAD");
+        return DossierResponse.from(dossier);
+    }
+
+    /** Correction du montant ou de l'échéance, seulement avant la première relance. */
+    @Transactional
+    public DossierResponse modifier(Long id, DossierModificationRequest requete) {
+        Utilisateur agent = utilisateurCourant.get();
+        Dossier dossier = trouver(id);
+        verifierEcriture(agent, dossier);
+        if (dossier.getStatut() != StatutDossier.AMIABLE) {
+            throw new BusinessException("Le montant et l'échéance ne sont modifiables qu'avant la première relance");
+        }
+        dossier.setMontantInitial(requete.montantInitial());
+        dossier.setDateEcheance(requete.dateEcheance());
+        recalculerMontantRestant(dossier);
+        auditService.enregistrer(agent, "MODIFICATION_DOSSIER", "Dossier", id,
+                dossier.getNumeroDossier() + " – montant initial " + dossier.getMontantInitial()
+                        + " MAD, échéance " + dossier.getDateEcheance());
+        return DossierResponse.from(dossier);
+    }
+
+    /** US-15 : le Responsable Recouvrement confie le dossier à un agent actif. */
+    @Transactional
+    public DossierResponse affecterAgent(Long id, AffectationRequest requete) {
+        Utilisateur responsable = utilisateurCourant.get();
+        Dossier dossier = trouver(id);
+        if (dossier.getStatut().estCloture()) {
+            throw new BusinessException("Un dossier clôturé ne peut plus être modifié");
+        }
+        Utilisateur agent = utilisateurRepository.findById(requete.agentId())
+                .orElseThrow(() -> new NotFoundException("Agent introuvable"));
+        if (agent.getRole() != RoleUtilisateur.AGENT_RECOUVREMENT || !agent.isActif()) {
+            throw new BusinessException("Le dossier doit être confié à un agent de recouvrement actif");
+        }
+        dossier.setAgent(agent);
+        auditService.enregistrer(responsable, "AFFECTATION_AGENT", "Dossier", id,
+                dossier.getNumeroDossier() + " confié à " + agent.getNom());
+        return DossierResponse.from(dossier);
+    }
+
+    @Transactional(readOnly = true)
+    public List<GarantieResponse> listerGaranties(Long dossierId) {
+        Dossier dossier = trouver(dossierId);
+        verifierLecture(utilisateurCourant.get(), dossier);
+        return garantieRepository.findByDossierIdOrderByIdAsc(dossierId).stream().map(GarantieResponse::from).toList();
+    }
+
+    /** US-05 : l'agent enregistre une garantie sur son dossier. */
+    @Transactional
+    public GarantieResponse ajouterGarantie(Long dossierId, GarantieRequest requete) {
+        Utilisateur agent = utilisateurCourant.get();
+        Dossier dossier = trouver(dossierId);
+        verifierEcriture(agent, dossier);
+        Garantie garantie = new Garantie();
+        garantie.setDossier(dossier);
+        garantie.setType(requete.type());
+        garantie.setValeurEstimee(requete.valeurEstimee());
+        garantie.setDescription(requete.description() == null || requete.description().isBlank()
+                ? null : requete.description().trim());
+        garantieRepository.save(garantie);
+        auditService.enregistrer(agent, "AJOUT_GARANTIE", "Dossier", dossierId,
+                dossier.getNumeroDossier() + " – " + requete.type() + " – " + requete.valeurEstimee() + " MAD");
+        return GarantieResponse.from(garantie);
+    }
+
+    @Transactional
+    public void supprimerGarantie(Long dossierId, Long garantieId) {
+        Utilisateur agent = utilisateurCourant.get();
+        Dossier dossier = trouver(dossierId);
+        verifierEcriture(agent, dossier);
+        Garantie garantie = garantieRepository.findById(garantieId)
+                .filter(g -> g.getDossier().getId().equals(dossierId))
+                .orElseThrow(() -> new NotFoundException("Garantie introuvable"));
+        garantieRepository.delete(garantie);
+        auditService.enregistrer(agent, "SUPPRESSION_GARANTIE", "Dossier", dossierId,
+                dossier.getNumeroDossier() + " – " + garantie.getType() + " – " + garantie.getValeurEstimee() + " MAD");
+    }
+
+    /**
+     * Règle validée : montant restant = montant initial + frais à la charge du client − paiements validés.
+     * Il est toujours recalculé, jamais saisi à la main.
+     */
+    public void recalculerMontantRestant(Dossier dossier) {
+        BigDecimal frais = Optional.ofNullable(fraisRepository.totalFraisClient(dossier.getId())).orElse(BigDecimal.ZERO);
+        BigDecimal paiements = Optional.ofNullable(
+                paiementRepository.totalPaiements(dossier.getId(), StatutPaiement.VALIDE)).orElse(BigDecimal.ZERO);
+        dossier.setMontantRestant(dossier.getMontantInitial().add(frais).subtract(paiements));
+    }
+
+    /** Numéro lisible et unique par année : DOS-2026-0001, DOS-2026-0002… */
+    public String genererNumero() {
+        String prefixe = "DOS-" + Year.now().getValue() + "-";
+        long suivant = dossierRepository.countByNumeroDossierStartingWith(prefixe) + 1;
+        return prefixe + String.format("%04d", suivant);
+    }
+
+    private Dossier trouver(Long id) {
+        return dossierRepository.findById(id).orElseThrow(() -> new NotFoundException("Dossier introuvable"));
+    }
+
+    private void verifierLecture(Utilisateur utilisateur, Dossier dossier) {
+        switch (utilisateur.getRole()) {
+            case AGENT_RECOUVREMENT -> {
+                if (dossier.getAgent() == null || !Objects.equals(dossier.getAgent().getId(), utilisateur.getId())) {
+                    throw new ForbiddenException("Ce dossier ne vous est pas affecté");
+                }
+            }
+            case AVOCAT -> {
+                if (utilisateur.getCabinet() == null || dossier.getCabinet() == null
+                        || !Objects.equals(dossier.getCabinet().getId(), utilisateur.getCabinet().getId())) {
+                    throw new ForbiddenException("Ce dossier n'est pas confié à votre cabinet");
+                }
+            }
+            case ADMIN -> throw new ForbiddenException("Les dossiers sont réservés aux profils métier");
+            default -> {
+                // Responsables et Contrôleur : consultation de tous les dossiers
+            }
+        }
+    }
+
+    private void verifierEcriture(Utilisateur agent, Dossier dossier) {
+        verifierLecture(agent, dossier);
+        if (dossier.getStatut().estCloture()) {
+            throw new BusinessException("Un dossier clôturé ne peut plus être modifié");
+        }
+    }
+}

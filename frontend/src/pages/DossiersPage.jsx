@@ -1,0 +1,283 @@
+import { useEffect, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
+import {
+  Alert,
+  Autocomplete,
+  Box,
+  Button,
+  Card,
+  CardContent,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogTitle,
+  MenuItem,
+  Paper,
+  Stack,
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableRow,
+  TextField,
+  Typography,
+} from '@mui/material'
+import api, { messageErreur } from '../api/client.js'
+import { useAuth } from '../auth/useAuth.js'
+import PageTitre from '../components/PageTitre.jsx'
+import StatutChip from '../components/StatutChip.jsx'
+import { STATUTS_DOSSIER, aujourdhui, estCloture, formatDate, formatMontant } from '../constants.js'
+
+const TITRES = {
+  AGENT_RECOUVREMENT: ['Mes dossiers', 'Dossiers de recouvrement dont vous avez la charge.'],
+  AVOCAT: ['Dossiers du cabinet', 'Dossiers transférés à votre cabinet en phase contentieuse.'],
+}
+const TITRE_PAR_DEFAUT = ['Dossiers', "Portefeuille des dossiers de recouvrement de la banque."]
+
+function Indicateur({ libelle, valeur }) {
+  return (
+    <Card variant="outlined" sx={{ flex: 1 }}>
+      <CardContent>
+        <Typography variant="body2" color="text.secondary">
+          {libelle}
+        </Typography>
+        <Typography variant="h6" sx={{ fontWeight: 700 }}>
+          {valeur}
+        </Typography>
+      </CardContent>
+    </Card>
+  )
+}
+
+/** Liste des dossiers (filtrée par le backend selon le rôle) et création d'un dossier (US-04). */
+export default function DossiersPage() {
+  const { utilisateur } = useAuth()
+  const navigate = useNavigate()
+  const estAgent = utilisateur.role === 'AGENT_RECOUVREMENT'
+  const [titre, sousTitre] = TITRES[utilisateur.role] ?? TITRE_PAR_DEFAUT
+
+  const [dossiers, setDossiers] = useState([])
+  const [chargement, setChargement] = useState(true)
+  const [erreur, setErreur] = useState('')
+  const [recherche, setRecherche] = useState('')
+  const [statut, setStatut] = useState('')
+  const [creation, setCreation] = useState(null)
+  const [clients, setClients] = useState([])
+  const [erreurFormulaire, setErreurFormulaire] = useState('')
+  const [envoi, setEnvoi] = useState(false)
+
+  useEffect(() => {
+    api
+      .get('/dossiers')
+      .then((reponse) => setDossiers(reponse.data))
+      .catch((err) => setErreur(messageErreur(err)))
+      .finally(() => setChargement(false))
+  }, [])
+
+  const ouvrirCreation = async () => {
+    setErreurFormulaire('')
+    setCreation({ client: null, montantInitial: '', dateEcheance: '' })
+    try {
+      const reponse = await api.get('/clients')
+      setClients(reponse.data)
+    } catch (err) {
+      setErreurFormulaire(messageErreur(err))
+    }
+  }
+
+  const creer = async (event) => {
+    event.preventDefault()
+    setEnvoi(true)
+    setErreurFormulaire('')
+    try {
+      const reponse = await api.post('/dossiers', {
+        clientId: creation.client?.id ?? null,
+        montantInitial: creation.montantInitial === '' ? null : Number(creation.montantInitial),
+        dateEcheance: creation.dateEcheance || null,
+      })
+      navigate(`/dossiers/${reponse.data.id}`, {
+        state: { message: `Le dossier ${reponse.data.numeroDossier} a été créé en phase amiable.` },
+      })
+    } catch (err) {
+      setErreurFormulaire(messageErreur(err))
+      setEnvoi(false)
+    }
+  }
+
+  const terme = recherche.trim().toLowerCase()
+  const dossiersAffiches = dossiers.filter(
+    (d) =>
+      (!statut || d.statut === statut) &&
+      (!terme ||
+        d.numeroDossier.toLowerCase().includes(terme) ||
+        d.clientNom.toLowerCase().includes(terme) ||
+        d.clientCinOuICE.toLowerCase().includes(terme)),
+  )
+  const enCours = dossiers.filter((d) => !estCloture(d.statut))
+  const somme = (liste, champ) => liste.reduce((total, d) => total + Number(d[champ] ?? 0), 0)
+
+  let messageVide = 'Aucun dossier ne correspond aux filtres.'
+  if (chargement) {
+    messageVide = 'Chargement…'
+  } else if (dossiers.length === 0) {
+    messageVide =
+      utilisateur.role === 'AVOCAT'
+        ? "Aucun dossier n'a encore été transféré à votre cabinet."
+        : estAgent
+          ? 'Aucun dossier pour le moment : créez-en un avec « Nouveau dossier ».'
+          : 'Aucun dossier pour le moment.'
+  }
+
+  return (
+    <>
+      <PageTitre
+        titre={titre}
+        sousTitre={sousTitre}
+        actions={
+          estAgent && (
+            <Button variant="contained" onClick={ouvrirCreation}>
+              Nouveau dossier
+            </Button>
+          )
+        }
+      />
+      {erreur && (
+        <Alert severity="error" sx={{ mb: 2 }}>
+          {erreur}
+        </Alert>
+      )}
+
+      <Stack direction={{ xs: 'column', sm: 'row' }} spacing={2} sx={{ mb: 3 }}>
+        <Indicateur libelle="Dossiers en cours" valeur={enCours.length} />
+        <Indicateur libelle="Impayés initiaux (en cours)" valeur={formatMontant(somme(enCours, 'montantInitial'))} />
+        <Indicateur libelle="Reste à recouvrer" valeur={formatMontant(somme(enCours, 'montantRestant'))} />
+      </Stack>
+
+      <Stack direction={{ xs: 'column', sm: 'row' }} spacing={2} sx={{ mb: 2 }}>
+        <TextField
+          label="Rechercher (n° de dossier, client, CIN/ICE)"
+          value={recherche}
+          onChange={(e) => setRecherche(e.target.value)}
+          size="small"
+          sx={{ width: { xs: '100%', sm: 360 }, bgcolor: 'background.paper' }}
+        />
+        <TextField
+          select
+          label="Statut"
+          value={statut}
+          onChange={(e) => setStatut(e.target.value)}
+          size="small"
+          slotProps={{ select: { displayEmpty: true }, inputLabel: { shrink: true } }}
+          sx={{ width: { xs: '100%', sm: 240 }, bgcolor: 'background.paper' }}
+        >
+          <MenuItem value="">Tous les statuts</MenuItem>
+          {Object.entries(STATUTS_DOSSIER).map(([code, info]) => (
+            <MenuItem key={code} value={code}>
+              {info.label}
+            </MenuItem>
+          ))}
+        </TextField>
+      </Stack>
+
+      <TableContainer component={Paper} variant="outlined">
+        <Table size="small">
+          <TableHead>
+            <TableRow>
+              <TableCell>N° de dossier</TableCell>
+              <TableCell>Client</TableCell>
+              <TableCell align="right">Montant initial</TableCell>
+              <TableCell align="right">Reste à recouvrer</TableCell>
+              <TableCell>Échéance impayée</TableCell>
+              <TableCell>Statut</TableCell>
+              {!estAgent && <TableCell>Agent</TableCell>}
+            </TableRow>
+          </TableHead>
+          <TableBody>
+            {dossiersAffiches.length === 0 && (
+              <TableRow>
+                <TableCell colSpan={7} sx={{ color: 'text.secondary', py: 4, textAlign: 'center' }}>
+                  {messageVide}
+                </TableCell>
+              </TableRow>
+            )}
+            {dossiersAffiches.map((d) => (
+              <TableRow
+                key={d.id}
+                hover
+                tabIndex={0}
+                onClick={() => navigate(`/dossiers/${d.id}`)}
+                onKeyDown={(e) => e.key === 'Enter' && navigate(`/dossiers/${d.id}`)}
+                sx={{ cursor: 'pointer' }}
+              >
+                <TableCell sx={{ fontWeight: 700, color: 'primary.main', whiteSpace: 'nowrap' }}>
+                  {d.numeroDossier}
+                </TableCell>
+                <TableCell>{d.clientNom}</TableCell>
+                <TableCell align="right" sx={{ whiteSpace: 'nowrap' }}>
+                  {formatMontant(d.montantInitial)}
+                </TableCell>
+                <TableCell align="right" sx={{ whiteSpace: 'nowrap', fontWeight: 600 }}>
+                  {formatMontant(d.montantRestant)}
+                </TableCell>
+                <TableCell>{formatDate(d.dateEcheance)}</TableCell>
+                <TableCell>
+                  <StatutChip statut={d.statut} />
+                </TableCell>
+                {!estAgent && <TableCell>{d.agentNom ?? 'Non affecté'}</TableCell>}
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      </TableContainer>
+
+      <Dialog open={Boolean(creation)} onClose={() => setCreation(null)} fullWidth maxWidth="sm">
+        {creation && (
+          <form onSubmit={creer} noValidate>
+            <DialogTitle>Nouveau dossier de recouvrement</DialogTitle>
+            <DialogContent>
+              <Stack spacing={2} sx={{ pt: 1 }}>
+                {erreurFormulaire && <Alert severity="error">{erreurFormulaire}</Alert>}
+                <Autocomplete
+                  options={clients}
+                  value={creation.client}
+                  onChange={(_, client) => setCreation((c) => ({ ...c, client }))}
+                  getOptionLabel={(c) => `${c.nomRaisonSociale} (${c.cinOuICE})`}
+                  isOptionEqualToValue={(a, b) => a.id === b.id}
+                  noOptionsText="Aucun client trouvé : enregistrez-le d'abord dans « Clients »."
+                  renderInput={(params) => <TextField {...params} label="Client débiteur" required autoFocus />}
+                />
+                <TextField
+                  label="Montant impayé initial (MAD)"
+                  type="number"
+                  value={creation.montantInitial}
+                  onChange={(e) => setCreation((c) => ({ ...c, montantInitial: e.target.value }))}
+                  required
+                  slotProps={{ htmlInput: { min: 0.01, step: 0.01 } }}
+                />
+                <TextField
+                  label="Date de l'échéance impayée"
+                  type="date"
+                  value={creation.dateEcheance}
+                  onChange={(e) => setCreation((c) => ({ ...c, dateEcheance: e.target.value }))}
+                  required
+                  slotProps={{ inputLabel: { shrink: true }, htmlInput: { max: aujourdhui() } }}
+                />
+                <Box sx={{ color: 'text.secondary', typography: 'body2' }}>
+                  Le numéro du dossier est attribué automatiquement, le dossier démarre en phase amiable et vous en
+                  êtes l'agent responsable.
+                </Box>
+              </Stack>
+            </DialogContent>
+            <DialogActions sx={{ px: 3, pb: 2 }}>
+              <Button onClick={() => setCreation(null)}>Annuler</Button>
+              <Button type="submit" variant="contained" disabled={envoi}>
+                Créer le dossier
+              </Button>
+            </DialogActions>
+          </form>
+        )}
+      </Dialog>
+    </>
+  )
+}
