@@ -1,0 +1,330 @@
+import { useState } from 'react'
+import {
+  Alert,
+  Box,
+  Button,
+  Card,
+  CardContent,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogTitle,
+  MenuItem,
+  Stack,
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableRow,
+  TextField,
+  Typography,
+} from '@mui/material'
+import api, { messageErreur } from '../../api/client.js'
+import { useAuth } from '../../auth/useAuth.js'
+import TimerChip from '../TimerChip.jsx'
+import { TYPES_ACTION, estCloture, formatDate, formatDateHeure, formatMontant } from '../../constants.js'
+
+const RELANCES = {
+  RELANCE_1: { nom: 'la relance 1', titre: 'Relance 1', moyen: 'lettre simple', statut: 'Amiable – relance 1' },
+  RELANCE_2: {
+    nom: 'la relance 2',
+    titre: 'Relance 2',
+    moyen: 'lettre recommandée avec accusé de réception',
+    statut: 'Amiable – relance 2',
+  },
+}
+
+/** Phrase qui explique où en est le dossier et ce qui est attendu ensuite. */
+function explication(dossier) {
+  const timer = dossier.timer
+  const relance = timer && RELANCES[timer.etape]
+  if (relance) {
+    const frais = `Frais prévus : ${formatMontant(timer.montantPrevu)} (${relance.moyen}), à la charge du client.`
+    if (timer.joursRestants > 0) {
+      return `Date limite de ${relance.nom} : ${formatDate(timer.dateLimite)}, dans ${timer.joursRestants} jour(s). Elle sera possible à partir de cette date. ${frais}`
+    }
+    if (timer.joursRestants === 0) {
+      return `${relance.titre} à envoyer aujourd'hui (date limite : ${formatDate(timer.dateLimite)}). ${frais}`
+    }
+    return `${relance.titre} en retard de ${-timer.joursRestants} jour(s) : la date limite était le ${formatDate(timer.dateLimite)}. ${frais}`
+  }
+  if (timer?.etape === 'TRANSFERT') {
+    return `Les deux relances ont été envoyées sans règlement complet. Le Responsable Service peut transférer le dossier à un cabinet d'avocats. Honoraires prévus : ${formatMontant(timer.montantPrevu)}, calculés sur le montant initial et payés par la banque.`
+  }
+  if (timer?.etape === 'SOLDE') {
+    return 'Le reste à recouvrer est nul : le dossier pourra être clôturé « Soldé » par le Responsable Service.'
+  }
+  if (estCloture(dossier.statut)) {
+    return 'Dossier clôturé.'
+  }
+  return `Phase contentieuse : le dossier est suivi par ${dossier.cabinetNom ?? "le cabinet d'avocats"}.`
+}
+
+/** Timer de la phase amiable, relances (US-06), transfert au cabinet (US-08) et historique horodaté. */
+export default function SuiviProcedure({ dossier, actions, role, onChange }) {
+  const { utilisateur } = useAuth()
+  const timer = dossier.timer
+  const relance = timer && RELANCES[timer.etape]
+  const peutRelancer = role === 'AGENT_RECOUVREMENT' && Boolean(relance)
+  const peutTransferer = role === 'RESPONSABLE_SERVICE' && timer?.etape === 'TRANSFERT'
+  const peutAjouterAction = utilisateur.role === 'AVOCAT' && !estCloture(dossier.statut)
+
+  const [confirmation, setConfirmation] = useState(false)
+  const [transfert, setTransfert] = useState(null)
+  const [actionFormulaire, setActionFormulaire] = useState(null)
+  const [erreur, setErreur] = useState('')
+  const [envoi, setEnvoi] = useState(false)
+
+  const ajouterAction = async (event) => {
+    event.preventDefault()
+    setEnvoi(true)
+    setErreur('')
+    try {
+      await api.post(`/dossiers/${dossier.id}/actions`, {
+        typeAction: actionFormulaire.typeAction,
+        commentaire: actionFormulaire.commentaire.trim(),
+      })
+      setActionFormulaire(null)
+      onChange("L'action de procédure a été ajoutée à l'historique.")
+    } catch (err) {
+      setErreur(messageErreur(err))
+    } finally {
+      setEnvoi(false)
+    }
+  }
+
+  const relancer = async () => {
+    setEnvoi(true)
+    setErreur('')
+    try {
+      await api.post(`/dossiers/${dossier.id}/relances`)
+      setConfirmation(false)
+      onChange(`${relance.titre} enregistrée : le dossier passe au statut « ${relance.statut} ».`)
+    } catch (err) {
+      setErreur(messageErreur(err))
+    } finally {
+      setEnvoi(false)
+    }
+  }
+
+  const ouvrirTransfert = async () => {
+    setErreur('')
+    try {
+      const reponse = await api.get('/cabinets')
+      setTransfert({ cabinets: reponse.data, cabinetId: '' })
+    } catch (err) {
+      setErreur(messageErreur(err))
+    }
+  }
+
+  const transferer = async (event) => {
+    event.preventDefault()
+    setEnvoi(true)
+    setErreur('')
+    try {
+      const reponse = await api.post(`/dossiers/${dossier.id}/transfert`, {
+        cabinetId: transfert.cabinetId === '' ? null : Number(transfert.cabinetId),
+      })
+      setTransfert(null)
+      onChange(`Dossier transféré à ${reponse.data.cabinetNom} : il passe en phase contentieuse.`)
+    } catch (err) {
+      setErreur(messageErreur(err))
+    } finally {
+      setEnvoi(false)
+    }
+  }
+
+  const fermer = () => {
+    setConfirmation(false)
+    setTransfert(null)
+    setActionFormulaire(null)
+    setErreur('')
+  }
+
+  return (
+    <Card variant="outlined" sx={{ mb: 3 }}>
+      <CardContent>
+        <Box sx={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 2, mb: 1.5 }}>
+          <Typography variant="h6" sx={{ fontWeight: 700, flexGrow: 1 }}>
+            Suivi de la procédure
+          </Typography>
+          {timer && <TimerChip timer={timer} size="medium" />}
+        </Box>
+        {erreur && !confirmation && !transfert && !actionFormulaire && (
+          <Alert severity="error" sx={{ mb: 2 }} onClose={() => setErreur('')}>
+            {erreur}
+          </Alert>
+        )}
+        <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+          {explication(dossier)}
+        </Typography>
+
+        {peutRelancer && (
+          <Button variant="contained" disabled={!timer.actionPossible} onClick={() => setConfirmation(true)}>
+            Envoyer {relance.nom}
+          </Button>
+        )}
+        {peutTransferer && (
+          <Button variant="contained" color="secondary" onClick={ouvrirTransfert}>
+            Transférer à un cabinet d'avocats
+          </Button>
+        )}
+        {peutAjouterAction && (
+          <Button
+            variant="contained"
+            onClick={() => setActionFormulaire({ typeAction: 'RELANCE_HUISSIER', commentaire: '' })}
+          >
+            Ajouter une action de procédure
+          </Button>
+        )}
+
+        <Typography variant="subtitle1" sx={{ fontWeight: 700, mt: 3, mb: 1 }}>
+          Historique des étapes
+        </Typography>
+        <TableContainer>
+          <Table size="small">
+            <TableHead>
+              <TableRow>
+                <TableCell>Date et heure</TableCell>
+                <TableCell>Étape</TableCell>
+                <TableCell>Détail</TableCell>
+                <TableCell>Par</TableCell>
+              </TableRow>
+            </TableHead>
+            <TableBody>
+              {actions.length === 0 && (
+                <TableRow>
+                  <TableCell colSpan={4} sx={{ color: 'text.secondary', py: 3, textAlign: 'center' }}>
+                    Aucune étape pour le moment : aucune relance n'a encore été envoyée.
+                  </TableCell>
+                </TableRow>
+              )}
+              {actions.map((a) => (
+                <TableRow key={a.id}>
+                  <TableCell sx={{ whiteSpace: 'nowrap' }}>{formatDateHeure(a.dateAction)}</TableCell>
+                  <TableCell sx={{ fontWeight: 600 }}>{TYPES_ACTION[a.typeAction] ?? a.typeAction}</TableCell>
+                  <TableCell>{a.commentaire || '—'}</TableCell>
+                  <TableCell>{a.auteurNom}</TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </TableContainer>
+      </CardContent>
+
+      <Dialog open={confirmation} onClose={fermer} fullWidth maxWidth="sm">
+        {confirmation && relance && (
+          <>
+            <DialogTitle>Envoyer {relance.nom} ?</DialogTitle>
+            <DialogContent>
+              <Stack spacing={2} sx={{ pt: 1 }}>
+                {erreur && <Alert severity="error">{erreur}</Alert>}
+                <Typography variant="body2">
+                  L'envoi est horodaté et ne peut pas être annulé. Le dossier passera au statut « {relance.statut} ».
+                </Typography>
+                <Typography variant="body2">
+                  Frais de {relance.moyen} : <strong>{formatMontant(timer.montantPrevu)}</strong>, à la charge du
+                  client. Le reste à recouvrer passera de {formatMontant(dossier.montantRestant)} à{' '}
+                  <strong>{formatMontant(Number(dossier.montantRestant) + Number(timer.montantPrevu))}</strong>.
+                </Typography>
+              </Stack>
+            </DialogContent>
+            <DialogActions sx={{ px: 3, pb: 2 }}>
+              <Button onClick={fermer}>Annuler</Button>
+              <Button variant="contained" onClick={relancer} disabled={envoi}>
+                Confirmer l'envoi
+              </Button>
+            </DialogActions>
+          </>
+        )}
+      </Dialog>
+
+      <Dialog open={Boolean(transfert)} onClose={fermer} fullWidth maxWidth="sm">
+        {transfert && (
+          <form onSubmit={transferer} noValidate>
+            <DialogTitle>Transférer le dossier {dossier.numeroDossier}</DialogTitle>
+            <DialogContent>
+              <Stack spacing={2} sx={{ pt: 1 }}>
+                {erreur && <Alert severity="error">{erreur}</Alert>}
+                <TextField
+                  select
+                  label="Cabinet d'avocats"
+                  value={transfert.cabinetId}
+                  onChange={(e) => setTransfert((t) => ({ ...t, cabinetId: e.target.value }))}
+                  required
+                  autoFocus
+                >
+                  {transfert.cabinets.map((c) => (
+                    <MenuItem key={c.id} value={c.id}>
+                      {c.nomCabinet} – {c.ville}
+                      {c.nombreAvocats === 0 ? ' (aucun compte avocat)' : ''}
+                    </MenuItem>
+                  ))}
+                </TextField>
+                <Typography variant="body2" color="text.secondary">
+                  Le dossier passera en phase contentieuse (« Contentieux – cabinet ») et sera visible par les avocats
+                  de ce cabinet. Honoraires : <strong>{formatMontant(timer.montantPrevu)}</strong>, créés une seule fois
+                  et payés par la banque : ils ne s'ajoutent pas à la dette du client.
+                </Typography>
+              </Stack>
+            </DialogContent>
+            <DialogActions sx={{ px: 3, pb: 2 }}>
+              <Button onClick={fermer}>Annuler</Button>
+              <Button type="submit" variant="contained" color="secondary" disabled={envoi}>
+                Transférer
+              </Button>
+            </DialogActions>
+          </form>
+        )}
+      </Dialog>
+
+      <Dialog open={Boolean(actionFormulaire)} onClose={fermer} fullWidth maxWidth="sm">
+        {actionFormulaire && (
+          <form onSubmit={ajouterAction} noValidate>
+            <DialogTitle>Ajouter une action de procédure</DialogTitle>
+            <DialogContent>
+              <Stack spacing={2} sx={{ pt: 1 }}>
+                {erreur && <Alert severity="error">{erreur}</Alert>}
+                <TextField
+                  select
+                  label="Type d'action"
+                  value={actionFormulaire.typeAction}
+                  onChange={(e) =>
+                    setActionFormulaire((f) => ({ ...f, typeAction: e.target.value }))
+                  }
+                  required
+                  autoFocus
+                >
+                  <MenuItem value="RELANCE_HUISSIER">Huissier</MenuItem>
+                  <MenuItem value="ACTION_JUSTICE">Action en justice</MenuItem>
+                  <MenuItem value="DECISION_TRIBUNAL">Décision du tribunal</MenuItem>
+                </TextField>
+                <TextField
+                  label="Commentaire"
+                  value={actionFormulaire.commentaire}
+                  onChange={(e) =>
+                    setActionFormulaire((f) => ({ ...f, commentaire: e.target.value }))
+                  }
+                  multiline
+                  minRows={4}
+                  required
+                />
+              </Stack>
+            </DialogContent>
+            <DialogActions sx={{ px: 3, pb: 2 }}>
+              <Button onClick={fermer}>Annuler</Button>
+              <Button
+                type="submit"
+                variant="contained"
+                disabled={envoi || actionFormulaire.commentaire.trim() === ''}
+              >
+                Ajouter
+              </Button>
+            </DialogActions>
+          </form>
+        )}
+      </Dialog>
+    </Card>
+  )
+}
